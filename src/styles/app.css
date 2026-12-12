@@ -640,11 +640,6 @@ body.two-column .stage {
 }
 
 /* Saved reading marker highlight & selection action pill */
-::highlight(reading-marker) {
-  background-color: rgba(255, 214, 102, 0.28);
-  color: #ffffff;
-}
-
 .reading-marker-hl {
   background: rgba(255, 214, 102, 0.28);
   color: #ffffff;

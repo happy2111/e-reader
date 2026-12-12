@@ -116,7 +116,6 @@ function loadLocalSavedPosition(book: BookItem): {
   return { chapterIndex: 0, chapterPage: 0 };
 }
 
-const READING_HIGHLIGHT_NAME = 'reading-marker';
 const MARKER_CFI_PREFIX = 'marker:';
 
 function encodeMarkerCfi(marker: ReadingMarkerRecord | null): string | null {
@@ -171,30 +170,7 @@ function decodeMarkerCfi(
   }
 }
 
-interface HighlightRegistryLike {
-  set(name: string, highlight: unknown): void;
-  delete(name: string): boolean;
-}
-
-type HighlightCtor = new (...ranges: Range[]) => unknown;
-
-function getCssHighlightApi(): {
-  highlights: HighlightRegistryLike;
-  HighlightCtor: HighlightCtor;
-} | null {
-  const g = globalThis as {
-    CSS?: { highlights?: HighlightRegistryLike };
-    Highlight?: HighlightCtor;
-  };
-  if (g.CSS?.highlights && typeof g.Highlight === 'function') {
-    return { highlights: g.CSS.highlights, HighlightCtor: g.Highlight };
-  }
-  return null;
-}
-
 function clearDomReadingHighlights(container: HTMLElement | null): void {
-  const api = getCssHighlightApi();
-  api?.highlights.delete(READING_HIGHLIGHT_NAME);
   if (!container) return;
   const marks = container.querySelectorAll('mark[data-reading-marker="true"]');
   if (marks.length === 0) return;
@@ -1221,13 +1197,8 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
     const range = buildRangeInBlock(blockEl, readingMarker.startOffset, readingMarker.endOffset);
     if (!range || range.collapsed) return;
 
-    const api = getCssHighlightApi();
-    if (api) {
-      api.highlights.set(READING_HIGHLIGHT_NAME, new api.HighlightCtor(range));
-    } else {
-      wrapRangeWithMarks(blockEl, range);
-    }
-  }, [readingMarker, currentChapterIndex, currentChapter.html, pageWidth, settings]);
+    wrapRangeWithMarks(blockEl, range);
+  }, [readingMarker, currentChapterIndex, currentChapter.html]);
 
   useEffect(() => {
     const syncSelection = () => {
@@ -1235,18 +1206,33 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
       selectionTimerRef.current = window.setTimeout(() => {
         selectionTimerRef.current = null;
         if (menuOpen || settingsOpen || syncOpen) {
-          setSelectionPrompt(null);
+          setSelectionPrompt((prev) => (prev ? null : prev));
           return;
         }
         const columns = columnsRef.current;
         if (!columns) {
-          setSelectionPrompt(null);
+          setSelectionPrompt((prev) => (prev ? null : prev));
           return;
         }
-        setSelectionPrompt(
-          extractSelectionMarkerDraft(columns, currentChapterIndex, clampedChapterPage),
-        );
-      }, 60);
+        const next = extractSelectionMarkerDraft(columns, currentChapterIndex, clampedChapterPage);
+        setSelectionPrompt((prev) => {
+          if (!prev && !next) return prev;
+          if (
+            prev &&
+            next &&
+            prev.chapterIndex === next.chapterIndex &&
+            prev.chapterPage === next.chapterPage &&
+            prev.blockIndex === next.blockIndex &&
+            prev.startOffset === next.startOffset &&
+            prev.endOffset === next.endOffset &&
+            Math.abs(prev.left - next.left) < 2 &&
+            Math.abs(prev.top - next.top) < 2
+          ) {
+            return prev;
+          }
+          return next;
+        });
+      }, 140);
     };
 
     document.addEventListener('selectionchange', syncSelection);
@@ -1468,6 +1454,7 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
           preset="regular"
           tone="dark"
           interactive
+          lens={false}
           radius={999}
           params={POPOVER_GLASS_PARAMS}
           style={{
