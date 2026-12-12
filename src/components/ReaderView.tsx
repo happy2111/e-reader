@@ -16,12 +16,16 @@ import {
 import type { BookItem, ChapterItem, ReaderSettings } from '../data/mockBooks';
 import {
   clearPendingProgress,
+  clearReadingMarker,
   enqueuePendingProgress,
   getCachedBookChapters,
   getPendingProgressForBook,
+  getReadingMarker,
   getSyncSnapshot,
   saveCachedBookChapters,
+  saveReadingMarker,
   saveSyncSnapshot,
+  type ReadingMarkerRecord,
   type SyncSnapshotRecord,
 } from '../offline/offlineDb';
 import { LiquidGlass } from './LiquidGlass';
@@ -79,18 +83,30 @@ function loadInitialSettings(): ReaderSettings {
   return { fontSize: 19, fontFamily: 'serif', lineHeight: 1.56, twoColumn: false };
 }
 
-function loadLocalSavedPosition(book: BookItem): { chapterIndex: number; chapterPage: number } {
+function loadLocalSavedPosition(book: BookItem): {
+  chapterIndex: number;
+  chapterPage: number;
+  blockIndex?: number;
+  charOffset?: number;
+} {
   if (book.isRemote || book.chapters.length === 0) {
     return { chapterIndex: 0, chapterPage: 0 };
   }
   try {
     const raw = localStorage.getItem(`mock-progress-${book.id}`);
     if (raw) {
-      const parsed = JSON.parse(raw) as { chapterIndex?: number; chapterPage?: number };
+      const parsed = JSON.parse(raw) as {
+        chapterIndex?: number;
+        chapterPage?: number;
+        blockIndex?: number;
+        charOffset?: number;
+      };
       if (typeof parsed.chapterIndex === 'number') {
         return {
           chapterIndex: Math.max(0, Math.min(parsed.chapterIndex, book.chapters.length - 1)),
           chapterPage: Math.max(0, parsed.chapterPage || 0),
+          blockIndex: typeof parsed.blockIndex === 'number' ? parsed.blockIndex : undefined,
+          charOffset: typeof parsed.charOffset === 'number' ? parsed.charOffset : undefined,
         };
       }
     }
@@ -100,23 +116,211 @@ function loadLocalSavedPosition(book: BookItem): { chapterIndex: number; chapter
   return { chapterIndex: 0, chapterPage: 0 };
 }
 
-function findRangeAtCharOffset(blockEl: HTMLElement, targetOffset: number): Range | null {
-  if (targetOffset <= 0) return null;
-  const walker = document.createTreeWalker(blockEl, NodeFilter.SHOW_TEXT);
-  let remaining = targetOffset;
-  let currentNode = walker.nextNode() as Text | null;
-  while (currentNode) {
-    const len = currentNode.textContent?.length ?? 0;
-    if (remaining <= len) {
-      const range = document.createRange();
-      range.setStart(currentNode, remaining);
-      range.setEnd(currentNode, remaining);
-      return range;
-    }
-    remaining -= len;
-    currentNode = walker.nextNode() as Text | null;
+const READING_HIGHLIGHT_NAME = 'reading-marker';
+
+interface HighlightRegistryLike {
+  set(name: string, highlight: unknown): void;
+  delete(name: string): boolean;
+}
+
+type HighlightCtor = new (...ranges: Range[]) => unknown;
+
+function getCssHighlightApi(): {
+  highlights: HighlightRegistryLike;
+  HighlightCtor: HighlightCtor;
+} | null {
+  const g = globalThis as {
+    CSS?: { highlights?: HighlightRegistryLike };
+    Highlight?: HighlightCtor;
+  };
+  if (g.CSS?.highlights && typeof g.Highlight === 'function') {
+    return { highlights: g.CSS.highlights, HighlightCtor: g.Highlight };
   }
   return null;
+}
+
+function clearDomReadingHighlights(container: HTMLElement | null): void {
+  const api = getCssHighlightApi();
+  api?.highlights.delete(READING_HIGHLIGHT_NAME);
+  if (!container) return;
+  const marks = container.querySelectorAll('mark[data-reading-marker="true"]');
+  if (marks.length === 0) return;
+  const parents = new Set<Node>();
+  for (const mark of Array.from(marks)) {
+    const parent = mark.parentNode;
+    if (!parent) continue;
+    parents.add(parent);
+    while (mark.firstChild) {
+      parent.insertBefore(mark.firstChild, mark);
+    }
+    parent.removeChild(mark);
+  }
+  for (const parent of parents) {
+    parent.normalize();
+  }
+}
+
+function buildRangeInBlock(
+  blockEl: HTMLElement,
+  startOffset: number,
+  endOffset = startOffset,
+): Range | null {
+  const walker = document.createTreeWalker(blockEl, NodeFilter.SHOW_TEXT);
+  const textNodes: Array<{ node: Text; start: number; end: number }> = [];
+  let total = 0;
+  let current = walker.nextNode() as Text | null;
+  while (current) {
+    const len = current.textContent?.length ?? 0;
+    if (len > 0) {
+      textNodes.push({ node: current, start: total, end: total + len });
+      total += len;
+    }
+    current = walker.nextNode() as Text | null;
+  }
+  if (textNodes.length === 0) return null;
+
+  const clampedStart = Math.max(0, Math.min(startOffset, total));
+  const clampedEnd = Math.max(clampedStart, Math.min(endOffset, total));
+
+  let startNode = textNodes[textNodes.length - 1].node;
+  let startNodeOffset = startNode.textContent?.length ?? 0;
+  let endNode = startNode;
+  let endNodeOffset = startNodeOffset;
+
+  for (const item of textNodes) {
+    if (clampedStart <= item.end) {
+      startNode = item.node;
+      startNodeOffset = Math.max(0, clampedStart - item.start);
+      break;
+    }
+  }
+  for (const item of textNodes) {
+    if (clampedEnd <= item.end) {
+      endNode = item.node;
+      endNodeOffset = Math.max(0, clampedEnd - item.start);
+      break;
+    }
+  }
+
+  const range = document.createRange();
+  range.setStart(startNode, startNodeOffset);
+  range.setEnd(endNode, endNodeOffset);
+  return range;
+}
+
+function wrapRangeWithMarks(blockEl: HTMLElement, range: Range): void {
+  const walker = document.createTreeWalker(blockEl, NodeFilter.SHOW_TEXT);
+  const targets: Array<{ node: Text; start: number; end: number }> = [];
+  let node = walker.nextNode() as Text | null;
+  while (node) {
+    const len = node.textContent?.length ?? 0;
+    if (len > 0 && range.intersectsNode(node)) {
+      const start = node === range.startContainer ? range.startOffset : 0;
+      const end = node === range.endContainer ? range.endOffset : len;
+      if (end > start) {
+        targets.push({ node, start, end });
+      }
+    }
+    node = walker.nextNode() as Text | null;
+  }
+
+  for (const item of targets) {
+    let targetNode = item.node;
+    if (item.start > 0) {
+      targetNode = targetNode.splitText(item.start);
+    }
+    const sliceLen = item.end - item.start;
+    if (sliceLen < (targetNode.textContent?.length ?? 0)) {
+      targetNode.splitText(sliceLen);
+    }
+    const mark = document.createElement('mark');
+    mark.className = 'reading-marker-hl';
+    mark.setAttribute('data-reading-marker', 'true');
+    targetNode.parentNode?.insertBefore(mark, targetNode);
+    mark.appendChild(targetNode);
+  }
+}
+
+interface SelectionPromptState {
+  chapterIndex: number;
+  chapterPage: number;
+  blockIndex: number;
+  startOffset: number;
+  endOffset: number;
+  snippet: string;
+  left: number;
+  top: number;
+  placement: 'above' | 'below';
+}
+
+function extractSelectionMarkerDraft(
+  columnsEl: HTMLElement,
+  chapterIndex: number,
+  chapterPage: number,
+): SelectionPromptState | null {
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || sel.rangeCount === 0) return null;
+
+  const cleanText = sel.toString().replace(/\s+/g, ' ').trim();
+  if (!cleanText) return null;
+
+  const range = sel.getRangeAt(0);
+  const startParent =
+    range.startContainer.nodeType === Node.ELEMENT_NODE
+      ? (range.startContainer as HTMLElement)
+      : range.startContainer.parentElement;
+  const blockEl = startParent?.closest?.('[data-block-index]') as HTMLElement | null;
+  if (!blockEl || !columnsEl.contains(blockEl)) return null;
+
+  const blockIndex = Number(blockEl.getAttribute('data-block-index') || 0);
+  let startOffset = 0;
+  let endOffset = 0;
+  try {
+    const pre = document.createRange();
+    pre.setStart(blockEl, 0);
+    pre.setEnd(range.startContainer, range.startOffset);
+    startOffset = pre.toString().length;
+
+    if (blockEl.contains(range.endContainer)) {
+      const endRange = document.createRange();
+      endRange.setStart(blockEl, 0);
+      endRange.setEnd(range.endContainer, range.endOffset);
+      endOffset = Math.max(startOffset + 1, endRange.toString().length);
+    } else {
+      const fullLen = blockEl.textContent?.length ?? startOffset + 1;
+      endOffset = Math.max(startOffset + 1, fullLen);
+    }
+  } catch {
+    return null;
+  }
+
+  const rect = range.getBoundingClientRect();
+  const fallbackRect = range.getClientRects()[0];
+  const anchor =
+    rect.width > 0 || rect.height > 0 ? rect : fallbackRect ?? blockEl.getBoundingClientRect();
+  if (anchor.width === 0 && anchor.height === 0) return null;
+
+  const halfPillWidth = 104;
+  const centerX = anchor.left + anchor.width / 2;
+  const left = Math.max(
+    16 + halfPillWidth,
+    Math.min(window.innerWidth - 16 - halfPillWidth, centerX),
+  );
+  const placement: 'above' | 'below' = anchor.top > 86 ? 'above' : 'below';
+  const top = placement === 'above' ? Math.max(54, anchor.top - 10) : Math.min(window.innerHeight - 60, anchor.bottom + 10);
+  const snippet = cleanText.length > 140 ? `${cleanText.slice(0, 140).trim()}…` : cleanText;
+
+  return {
+    chapterIndex,
+    chapterPage,
+    blockIndex,
+    startOffset,
+    endOffset,
+    snippet,
+    left,
+    top,
+    placement,
+  };
 }
 
 function getCaretPositionFromPoint(x: number, y: number): { node: Node; offset: number } | null {
@@ -192,6 +396,10 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
   } | null>(null);
   const [guideActive, setGuideActive] = useState(false);
   const [guideY, setGuideY] = useState(() => Math.round(window.innerHeight * 0.45));
+  const [readingMarker, setReadingMarker] = useState<ReadingMarkerRecord | null>(null);
+  const [selectionPrompt, setSelectionPrompt] = useState<SelectionPromptState | null>(null);
+  const [markerNotice, setMarkerNotice] = useState<string | null>(null);
+  const [jumpTick, setJumpTick] = useState(0);
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const columnsRef = useRef<HTMLDivElement | null>(null);
@@ -203,16 +411,60 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
     charOffset: number;
   } | null>(null);
   const pendingProgressRef = useRef<ProgressPayload | null>(null);
+  const selectionTimerRef = useRef<number | null>(null);
+  const noticeTimerRef = useRef<number | null>(null);
+
+  const showMarkerNotice = useCallback((message: string) => {
+    setMarkerNotice(message);
+    if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
+    noticeTimerRef.current = window.setTimeout(() => {
+      setMarkerNotice(null);
+      noticeTimerRef.current = null;
+    }, 2200);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (selectionTimerRef.current) window.clearTimeout(selectionTimerRef.current);
+      if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
+      clearDomReadingHighlights(null);
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
     getSyncSnapshot(book.id).then((snap) => {
       if (active && snap) setSyncSnapshot(snap);
     });
+    if (!book.isRemote) {
+      const localSaved = loadLocalSavedPosition(book);
+      getReadingMarker(book.id).then((marker) => {
+        if (!active) return;
+        setReadingMarker(marker);
+        if (marker) {
+          setCurrentChapterIndex(
+            Math.max(0, Math.min(marker.chapterIndex, Math.max(0, book.chapters.length - 1))),
+          );
+          targetBlockRef.current = {
+            chapterIndex: marker.chapterIndex,
+            blockIndex: marker.blockIndex,
+            charOffset: marker.startOffset,
+          };
+          setJumpTick((t) => t + 1);
+        } else if (typeof localSaved.blockIndex === 'number') {
+          targetBlockRef.current = {
+            chapterIndex: localSaved.chapterIndex,
+            blockIndex: localSaved.blockIndex,
+            charOffset: localSaved.charOffset ?? 0,
+          };
+          setJumpTick((t) => t + 1);
+        }
+      });
+    }
     return () => {
       active = false;
     };
-  }, [book.id]);
+  }, [book]);
 
   useEffect(() => {
     if (!book.isRemote || !book.totalChapters || book.totalChapters <= 0) {
@@ -225,9 +477,11 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
       fetchRemoteProgress(book.id),
       getCachedBookChapters(book.id),
       getPendingProgressForBook(book.id),
-    ]).then(([remoteChapters, remoteProgress, cachedChapters, pendingLocal]) => {
+      getReadingMarker(book.id),
+    ]).then(([remoteChapters, remoteProgress, cachedChapters, pendingLocal, savedMarker]) => {
       if (!active) return;
       setLoadingRemote(false);
+      setReadingMarker(savedMarker);
 
       const resolvedChapters =
         remoteChapters && remoteChapters.length > 0 ? remoteChapters : cachedChapters;
@@ -248,7 +502,17 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
           pendingLocal.updatedAt >= remoteProgress.updatedAt);
       const chosenProgress = usePending ? pendingLocal : remoteProgress;
 
-      if (chosenProgress) {
+      if (savedMarker) {
+        setCurrentChapterIndex(
+          Math.max(0, Math.min(savedMarker.chapterIndex, Math.max(0, (resolvedChapters?.length || 1) - 1))),
+        );
+        targetBlockRef.current = {
+          chapterIndex: savedMarker.chapterIndex,
+          blockIndex: savedMarker.blockIndex,
+          charOffset: savedMarker.startOffset,
+        };
+        setJumpTick((t) => t + 1);
+      } else if (chosenProgress) {
         setCurrentChapterIndex(
           Math.max(0, Math.min(chosenProgress.chapterIndex, (resolvedChapters?.length || 1) - 1)),
         );
@@ -257,6 +521,10 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
           blockIndex: chosenProgress.blockIndex,
           charOffset: chosenProgress.charOffset || 0,
         };
+        setJumpTick((t) => t + 1);
+      }
+
+      if (chosenProgress) {
         const snap: SyncSnapshotRecord = {
           ...chosenProgress,
           bookId: book.id,
@@ -359,25 +627,50 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
 
   useEffect(() => {
     const pending = targetBlockRef.current;
-    if (!pending || pageWidth <= 0 || pending.chapterIndex !== currentChapterIndex) return;
+    if (
+      !pending ||
+      pageWidth <= 0 ||
+      chapters.length === 0 ||
+      pending.chapterIndex !== currentChapterIndex
+    ) {
+      return;
+    }
     const columns = columnsRef.current;
     const viewport = viewportRef.current;
     if (!columns || !viewport) return;
 
     const el = columns.querySelector(`[data-block-index="${pending.blockIndex}"]`) as HTMLElement | null;
-    if (el) {
-      const range = findRangeAtCharOffset(el, pending.charOffset);
-      const targetRect = range ? range.getBoundingClientRect() : el.getBoundingClientRect();
-      const vpRect = viewport.getBoundingClientRect();
-      const stride = pageWidth + colGap;
-      const relativeX = targetRect.left - vpRect.left + currentChapterPage * stride;
-      const computedPage = Math.max(0, Math.floor(relativeX / stride));
-      setCurrentChapterPage(
-        Math.min(computedPage, (chapterPageCounts[currentChapterIndex] || 1) - 1),
-      );
+    if (!el) {
+      if (columns.innerHTML.trim().length > 0) {
+        targetBlockRef.current = null;
+      }
+      return;
     }
+
+    const range = buildRangeInBlock(el, pending.charOffset, pending.charOffset);
+    const rects = range ? range.getClientRects() : null;
+    const rangeRect = rects && rects.length > 0 ? rects[0] : range?.getBoundingClientRect();
+    const targetRect =
+      rangeRect && (rangeRect.width > 0 || rangeRect.height > 0)
+        ? rangeRect
+        : el.getBoundingClientRect();
+    const vpRect = viewport.getBoundingClientRect();
+    const stride = pageWidth + colGap;
+    const relativeX = targetRect.left - vpRect.left + currentChapterPage * stride;
+    const computedPage = Math.max(0, Math.floor(relativeX / stride));
+    setCurrentChapterPage(
+      Math.min(computedPage, (chapterPageCounts[currentChapterIndex] || 1) - 1),
+    );
     targetBlockRef.current = null;
-  }, [pageWidth, colGap, currentChapterIndex, currentChapterPage, chapterPageCounts]);
+  }, [
+    pageWidth,
+    colGap,
+    currentChapterIndex,
+    currentChapterPage,
+    chapterPageCounts,
+    chapters.length,
+    jumpTick,
+  ]);
 
   const getGlobalPageNumber = useCallback(() => {
     let sum = 0;
@@ -461,16 +754,18 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
     const globalPage = getGlobalPageNumber();
     const percentage = totalBookPages > 1 ? (globalPage - 1) / (totalBookPages - 1) : 1;
 
+    const { blockIndex, charOffset } = detectVisiblePosition();
     localStorage.setItem(
       `mock-progress-${book.id}`,
       JSON.stringify({
         chapterIndex: currentChapterIndex,
         chapterPage: currentChapterPage,
+        blockIndex,
+        charOffset,
         percentage,
       }),
     );
 
-    const { blockIndex, charOffset } = detectVisiblePosition();
     const payload: ProgressPayload = {
       chapterIndex: currentChapterIndex,
       blockIndex,
@@ -585,6 +880,7 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
       setCurrentChapterIndex(
         Math.max(0, Math.min(remoteProgress.chapterIndex, Math.max(0, chapters.length - 1))),
       );
+      setJumpTick((t) => t + 1);
       setSyncOpen(false);
     } finally {
       setSyncBusy(false);
@@ -737,6 +1033,142 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
     0,
     Math.min(currentChapterPage, (chapterPageCounts[currentChapterIndex] || 1) - 1),
   );
+
+  useLayoutEffect(() => {
+    const columns = columnsRef.current;
+    clearDomReadingHighlights(columns);
+    if (!columns || !readingMarker || readingMarker.chapterIndex !== currentChapterIndex) {
+      return;
+    }
+    const blockEl = columns.querySelector(
+      `[data-block-index="${readingMarker.blockIndex}"]`,
+    ) as HTMLElement | null;
+    if (!blockEl) return;
+
+    const range = buildRangeInBlock(blockEl, readingMarker.startOffset, readingMarker.endOffset);
+    if (!range || range.collapsed) return;
+
+    const api = getCssHighlightApi();
+    if (api) {
+      api.highlights.set(READING_HIGHLIGHT_NAME, new api.HighlightCtor(range));
+    } else {
+      wrapRangeWithMarks(blockEl, range);
+    }
+  }, [readingMarker, currentChapterIndex, currentChapter.html, pageWidth, settings]);
+
+  useEffect(() => {
+    const syncSelection = () => {
+      if (selectionTimerRef.current) window.clearTimeout(selectionTimerRef.current);
+      selectionTimerRef.current = window.setTimeout(() => {
+        selectionTimerRef.current = null;
+        if (menuOpen || settingsOpen || syncOpen) {
+          setSelectionPrompt(null);
+          return;
+        }
+        const columns = columnsRef.current;
+        if (!columns) {
+          setSelectionPrompt(null);
+          return;
+        }
+        setSelectionPrompt(
+          extractSelectionMarkerDraft(columns, currentChapterIndex, clampedChapterPage),
+        );
+      }, 60);
+    };
+
+    document.addEventListener('selectionchange', syncSelection);
+    window.addEventListener('resize', syncSelection);
+    return () => {
+      if (selectionTimerRef.current) window.clearTimeout(selectionTimerRef.current);
+      document.removeEventListener('selectionchange', syncSelection);
+      window.removeEventListener('resize', syncSelection);
+    };
+  }, [menuOpen, settingsOpen, syncOpen, currentChapterIndex, clampedChapterPage]);
+
+  const activeSelectionPrompt =
+    !menuOpen &&
+    !settingsOpen &&
+    !syncOpen &&
+    selectionPrompt &&
+    selectionPrompt.chapterIndex === currentChapterIndex &&
+    selectionPrompt.chapterPage === clampedChapterPage
+      ? selectionPrompt
+      : null;
+
+  const handleSaveSelectionMarker = useCallback(async () => {
+    if (!activeSelectionPrompt) return;
+    const now = new Date().toISOString();
+    const nextMarker: ReadingMarkerRecord = {
+      bookId: book.id,
+      chapterIndex: currentChapterIndex,
+      blockIndex: activeSelectionPrompt.blockIndex,
+      startOffset: activeSelectionPrompt.startOffset,
+      endOffset: activeSelectionPrompt.endOffset,
+      snippet: activeSelectionPrompt.snippet,
+      savedAt: now,
+    };
+
+    await saveReadingMarker(nextMarker);
+    setReadingMarker(nextMarker);
+    setSelectionPrompt(null);
+    window.getSelection()?.removeAllRanges();
+
+    const globalPage = getGlobalPageNumber();
+    const percentage = totalBookPages > 1 ? (globalPage - 1) / (totalBookPages - 1) : 1;
+    localStorage.setItem(
+      `mock-progress-${book.id}`,
+      JSON.stringify({
+        chapterIndex: currentChapterIndex,
+        chapterPage: clampedChapterPage,
+        blockIndex: nextMarker.blockIndex,
+        charOffset: nextMarker.startOffset,
+        percentage,
+      }),
+    );
+
+    const payload: ProgressPayload = {
+      chapterIndex: currentChapterIndex,
+      blockIndex: nextMarker.blockIndex,
+      charOffset: nextMarker.startOffset,
+      percentage,
+      updatedAt: now,
+    };
+    pendingProgressRef.current = null;
+    void persistProgressPayload(payload);
+    showMarkerNotice('Строка сохранена');
+  }, [
+    activeSelectionPrompt,
+    book.id,
+    currentChapterIndex,
+    clampedChapterPage,
+    getGlobalPageNumber,
+    totalBookPages,
+    persistProgressPayload,
+    showMarkerNotice,
+  ]);
+
+  const jumpToReadingMarker = useCallback(() => {
+    if (!readingMarker) return;
+    setMenuOpen(false);
+    setSyncOpen(false);
+    setSettingsOpen(false);
+    targetBlockRef.current = {
+      chapterIndex: readingMarker.chapterIndex,
+      blockIndex: readingMarker.blockIndex,
+      charOffset: readingMarker.startOffset,
+    };
+    setCurrentChapterIndex(
+      Math.max(0, Math.min(readingMarker.chapterIndex, Math.max(0, chapters.length - 1))),
+    );
+    setJumpTick((t) => t + 1);
+  }, [readingMarker, chapters.length]);
+
+  const handleClearReadingMarker = useCallback(async () => {
+    await clearReadingMarker(book.id);
+    setReadingMarker(null);
+    showMarkerNotice('Метка снята');
+  }, [book.id, showMarkerNotice]);
+
   const stride = pageWidth + colGap;
   const globalPage = getGlobalPageNumber();
   const chapterTotal = chapterPageCounts[currentChapterIndex] || 1;
@@ -776,6 +1208,7 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
 
         {loadingRemote && <div className="reader-status">Загрузка…</div>}
         {remoteError && <div className="reader-status">{remoteError}</div>}
+        {markerNotice && <div className="marker-toast">{markerNotice}</div>}
 
         {guideActive && (
           <>
@@ -824,6 +1257,38 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
 
       <div ref={measureRef} className="page-measure" />
 
+      {activeSelectionPrompt && (
+        <LiquidGlass
+          as="button"
+          className={`selection-marker-btn ${activeSelectionPrompt.placement === 'below' ? 'is-below' : 'is-above'}`}
+          preset="regular"
+          tone="dark"
+          interactive
+          radius={999}
+          params={POPOVER_GLASS_PARAMS}
+          style={{
+            left: `${activeSelectionPrompt.left}px`,
+            top: `${activeSelectionPrompt.top}px`,
+          }}
+          ariaLabel="Сохранить выделенную строку"
+          onClick={(e) => {
+            e.stopPropagation();
+            void handleSaveSelectionMarker();
+          }}
+        >
+          <span
+            className="selection-marker-inner"
+            onMouseDown={(e) => e.preventDefault()}
+            onTouchStart={(e) => e.stopPropagation()}
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M6 4h12v16l-6-4-6 4V4z" />
+            </svg>
+            <span>Остановился здесь</span>
+          </span>
+        </LiquidGlass>
+      )}
+
       {hudOpen && (
         <>
           <LiquidGlass
@@ -842,6 +1307,28 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
               <line x1="18" y1="6" x2="6" y2="18" />
             </svg>
           </LiquidGlass>
+
+          {readingMarker && (
+            <LiquidGlass
+              as="button"
+              className="glass-circle-btn glass-marker-btn"
+              preset="regular"
+              tone="dark"
+              interactive
+              radius={22}
+              params={CIRCLE_GLASS_PARAMS}
+              ariaLabel="К сохранённой строке"
+              title="К сохранённой строке"
+              onClick={(e) => {
+                e.stopPropagation();
+                jumpToReadingMarker();
+              }}
+            >
+              <svg viewBox="0 0 24 24">
+                <path d="M6 4h12v16l-6-4-6 4V4z" />
+              </svg>
+            </LiquidGlass>
+          )}
 
           <LiquidGlass
             as="button"
@@ -878,6 +1365,34 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
             params={POPOVER_GLASS_PARAMS}
           >
             <div className="popover-list" role="menu">
+              {readingMarker && (
+                <>
+                  <button
+                    type="button"
+                    className="popover-item"
+                    onClick={jumpToReadingMarker}
+                  >
+                    <svg viewBox="0 0 24 24">
+                      <path d="M6 4h12v16l-6-4-6 4V4z" />
+                    </svg>
+                    <span>К сохранённой строке</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="popover-item"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      void handleClearReadingMarker();
+                    }}
+                  >
+                    <svg viewBox="0 0 24 24">
+                      <line x1="6" y1="6" x2="18" y2="18" />
+                      <line x1="18" y1="6" x2="6" y2="18" />
+                    </svg>
+                    <span>Снять метку</span>
+                  </button>
+                </>
+              )}
               <button
                 type="button"
                 className={`popover-item ${guideActive ? 'is-active' : ''}`}
@@ -995,6 +1510,30 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
                       <div className="sync-snippet">
                         <span className="sync-snippet-label">Сохранённая строка</span>
                         <p className="sync-snippet-text">«{snippet}»</p>
+                      </div>
+                    )}
+                    {readingMarker && (
+                      <div className="sync-snippet sync-marker-card">
+                        <span className="sync-snippet-label">
+                          Закреплённая строка · гл. {readingMarker.chapterIndex + 1}
+                        </span>
+                        <p className="sync-snippet-text">«{readingMarker.snippet}»</p>
+                        <div className="sync-actions">
+                          <button
+                            type="button"
+                            className="seg-btn is-active"
+                            onClick={jumpToReadingMarker}
+                          >
+                            Перейти к строке
+                          </button>
+                          <button
+                            type="button"
+                            className="seg-btn"
+                            onClick={() => void handleClearReadingMarker()}
+                          >
+                            Снять метку
+                          </button>
+                        </div>
                       </div>
                     )}
                     <div className="sync-actions">

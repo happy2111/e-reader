@@ -2,7 +2,7 @@ import type { ProgressPayload } from '../api/booksApi';
 import type { BookItem, ChapterItem } from '../data/mockBooks';
 
 const DB_NAME = 'ereader-offline-db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 export const ASSET_CACHE_NAME = 'ereader-assets-v1';
 
 interface CachedBookRecord {
@@ -33,6 +33,16 @@ export interface SyncSnapshotRecord extends ProgressPayload {
   savedAt: string;
 }
 
+export interface ReadingMarkerRecord {
+  bookId: string;
+  chapterIndex: number;
+  blockIndex: number;
+  startOffset: number;
+  endOffset: number;
+  snippet: string;
+  savedAt: string;
+}
+
 export interface StorageEstimateInfo {
   remainingBytes: number;
   usageBytes: number;
@@ -58,6 +68,9 @@ function openDb(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains('syncSnapshot')) {
         db.createObjectStore('syncSnapshot', { keyPath: 'bookId' });
+      }
+      if (!db.objectStoreNames.contains('readingMarkers')) {
+        db.createObjectStore('readingMarkers', { keyPath: 'bookId' });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -294,6 +307,35 @@ export async function getSyncSnapshot(bookId: string): Promise<SyncSnapshotRecor
     return rec ?? null;
   } catch {
     return null;
+  }
+}
+
+export async function getReadingMarker(bookId: string): Promise<ReadingMarkerRecord | null> {
+  try {
+    const rec = await txRequest<ReadingMarkerRecord | undefined>(
+      'readingMarkers',
+      'readonly',
+      (s) => s.get(bookId),
+    );
+    return rec ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveReadingMarker(marker: ReadingMarkerRecord): Promise<void> {
+  try {
+    await txRequest('readingMarkers', 'readwrite', (s) => s.put(marker));
+  } catch {
+    // Ignore
+  }
+}
+
+export async function clearReadingMarker(bookId: string): Promise<void> {
+  try {
+    await txRequest('readingMarkers', 'readwrite', (s) => s.delete(bookId));
+  } catch {
+    // Ignore
   }
 }
 

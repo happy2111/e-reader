@@ -13,6 +13,7 @@ import { followPointerLight } from './lensglass/index.js';
 import {
   cacheBookForOffline,
   clearPendingProgress,
+  clearReadingMarker,
   getAllPendingProgress,
   getOfflineBookIds,
   getOfflineBooks,
@@ -180,6 +181,7 @@ export function App() {
       }
     }
     await removeOfflineBook(bookId);
+    await clearReadingMarker(bookId);
     setBooks((prev) => prev.filter((b) => b.id !== bookId));
     await refreshStorageAndOfflineIds();
   };
