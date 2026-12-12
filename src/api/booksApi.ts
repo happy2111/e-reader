@@ -24,6 +24,7 @@ interface RemoteProgressSummary {
   blockIndex: number;
   charOffset: number;
   percentage: number;
+  cfi?: string | null;
   updatedAt: string | null;
 }
 
@@ -51,6 +52,7 @@ export interface ProgressPayload {
   blockIndex: number;
   charOffset: number;
   percentage: number;
+  cfi?: string | null;
   updatedAt: string;
 }
 
@@ -58,7 +60,10 @@ export async function fetchRemoteBooks(): Promise<BookItem[] | null> {
   try {
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), 8000);
-    const res = await fetch(apiUrl('/api/books'), { signal: controller.signal });
+    const res = await fetch(apiUrl('/api/books'), {
+      signal: controller.signal,
+      cache: 'no-store',
+    });
     window.clearTimeout(timeout);
     if (!res.ok) return null;
 
@@ -122,9 +127,9 @@ export async function fetchRemoteChapters(
 ): Promise<ChapterItem[] | null> {
   try {
     const requests = Array.from({ length: totalChapters }, (_, idx) =>
-      fetch(apiUrl(`/api/books/${encodeURIComponent(bookId)}/chapters/${idx}`)).then((r) =>
-        r.ok ? (r.json() as Promise<RemoteChapterResponse>) : null,
-      ),
+      fetch(apiUrl(`/api/books/${encodeURIComponent(bookId)}/chapters/${idx}`), {
+        cache: 'no-store',
+      }).then((r) => (r.ok ? (r.json() as Promise<RemoteChapterResponse>) : null)),
     );
     const chapters = await Promise.all(requests);
     if (chapters.some((c) => c === null)) return null;
@@ -139,7 +144,9 @@ export async function fetchRemoteChapters(
 
 export async function fetchRemoteProgress(bookId: string): Promise<ProgressPayload | null> {
   try {
-    const res = await fetch(apiUrl(`/api/books/${encodeURIComponent(bookId)}/progress`));
+    const res = await fetch(apiUrl(`/api/books/${encodeURIComponent(bookId)}/progress`), {
+      cache: 'no-store',
+    });
     if (!res.ok) return null;
     return (await res.json()) as ProgressPayload;
   } catch {

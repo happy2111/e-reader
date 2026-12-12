@@ -8,7 +8,7 @@ import {
 } from './api/booksApi';
 import { LibraryView } from './components/LibraryView';
 import { ReaderView } from './components/ReaderView';
-import { MOCK_BOOKS, type BookItem } from './data/mockBooks';
+import type { BookItem } from './data/mockBooks';
 import { followPointerLight } from './lensglass/index.js';
 import {
   cacheBookForOffline,
@@ -24,7 +24,7 @@ import {
 } from './offline/offlineDb';
 
 export function App() {
-  const [books, setBooks] = useState<BookItem[]>(MOCK_BOOKS);
+  const [books, setBooks] = useState<BookItem[]>([]);
   const [backendOnline, setBackendOnline] = useState(false);
   const [browserOffline, setBrowserOffline] = useState(() =>
     typeof navigator !== 'undefined' ? !navigator.onLine : false,
@@ -59,6 +59,7 @@ export function App() {
           blockIndex: item.blockIndex,
           charOffset: item.charOffset,
           percentage: item.percentage,
+          cfi: item.cfi ?? null,
           updatedAt: item.updatedAt,
         });
         if (ok) {
@@ -89,10 +90,17 @@ export function App() {
     let active = true;
 
     async function initialLoad() {
-      const [ids, est] = await Promise.all([getOfflineBookIds(), getStorageEstimate()]);
+      const [ids, est, cachedEarly] = await Promise.all([
+        getOfflineBookIds(),
+        getStorageEstimate(),
+        getOfflineBooks(),
+      ]);
       if (!active) return;
       setOfflineIds(ids);
       setStorageEstimate(est);
+      if (cachedEarly.length > 0) {
+        setBooks(cachedEarly);
+      }
 
       await flushPendingQueue();
       const remote = await fetchRemoteBooks();
@@ -101,11 +109,15 @@ export function App() {
       if (remote !== null) {
         setBooks(remote);
         setBackendOnline(true);
+        setErrorMessage(null);
       } else {
         setBackendOnline(false);
         const cached = await getOfflineBooks();
-        if (active && cached.length > 0) {
+        if (!active) return;
+        if (cached.length > 0) {
           setBooks(cached);
+        } else {
+          setErrorMessage('Нет связи с сервером — не удалось загрузить общую библиотеку');
         }
       }
     }
@@ -130,42 +142,35 @@ export function App() {
     };
   }, [flushPendingQueue, syncBooksFromServer, refreshStorageAndOfflineIds]);
 
+  useEffect(() => {
+    if (activeBook) return;
+    const onResume = () => {
+      if (document.visibilityState === 'visible') {
+        void syncBooksFromServer();
+      }
+    };
+    const onFocus = () => {
+      void syncBooksFromServer();
+    };
+    document.addEventListener('visibilitychange', onResume);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      document.removeEventListener('visibilitychange', onResume);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [activeBook, syncBooksFromServer]);
+
   const handleUploadFile = async (file: File) => {
     setErrorMessage(null);
-    if (backendOnline) {
-      setUploading(true);
-      try {
-        const uploaded = await uploadRemoteEpub(file);
-        setBooks((prev) => [uploaded, ...prev]);
-      } catch (err) {
-        setErrorMessage(err instanceof Error ? err.message : 'Не удалось загрузить EPUB');
-      } finally {
-        setUploading(false);
-      }
-      return;
-    }
-
+    setUploading(true);
     try {
-      setUploading(true);
       const uploaded = await uploadRemoteEpub(file);
       setBackendOnline(true);
-      setBooks([uploaded]);
-    } catch {
-      const title = file.name.replace(/\.epub$/i, '') || 'Новая книга';
-      const localBook: BookItem = {
-        id: `local-${Date.now()}`,
-        title,
-        author: 'Локальный файл',
-        progress: 0,
-        cover: null,
-        chapters: [
-          {
-            title,
-            html: `<h1 data-block-index="0">${title}</h1><p data-block-index="1">Нет сети — книга добавлена локально.</p>`,
-          },
-        ],
-      };
-      setBooks((prev) => [localBook, ...prev]);
+      setBooks((prev) => [uploaded, ...prev.filter((b) => b.id !== uploaded.id)]);
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Не удалось загрузить EPUB на сервер',
+      );
     } finally {
       setUploading(false);
     }

@@ -1,4 +1,4 @@
-const SHELL_CACHE = 'ereader-shell-v1';
+const SHELL_CACHE = 'ereader-shell-v2';
 const ASSET_CACHE = 'ereader-assets-v1';
 const PRECACHE_URLS = self.__PRECACHE_URLS__ || ['/', '/index.html', '/manifest.webmanifest', '/icon.svg'];
 

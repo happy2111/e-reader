@@ -117,6 +117,59 @@ function loadLocalSavedPosition(book: BookItem): {
 }
 
 const READING_HIGHLIGHT_NAME = 'reading-marker';
+const MARKER_CFI_PREFIX = 'marker:';
+
+function encodeMarkerCfi(marker: ReadingMarkerRecord | null): string | null {
+  if (!marker) return null;
+  const payload = {
+    c: marker.chapterIndex,
+    b: marker.blockIndex,
+    s: marker.startOffset,
+    e: marker.endOffset,
+    q: marker.snippet.slice(0, 180),
+    t: marker.savedAt,
+  };
+  const raw = `${MARKER_CFI_PREFIX}${JSON.stringify(payload)}`;
+  return raw.length <= 1024
+    ? raw
+    : `${MARKER_CFI_PREFIX}${JSON.stringify({ ...payload, q: '' })}`;
+}
+
+function decodeMarkerCfi(
+  bookId: string,
+  cfi: string | null | undefined,
+): ReadingMarkerRecord | null {
+  if (!cfi || !cfi.startsWith(MARKER_CFI_PREFIX)) return null;
+  try {
+    const parsed = JSON.parse(cfi.slice(MARKER_CFI_PREFIX.length)) as {
+      c?: number;
+      b?: number;
+      s?: number;
+      e?: number;
+      q?: string;
+      t?: string;
+    };
+    if (
+      typeof parsed.c !== 'number' ||
+      typeof parsed.b !== 'number' ||
+      typeof parsed.s !== 'number' ||
+      typeof parsed.e !== 'number'
+    ) {
+      return null;
+    }
+    return {
+      bookId,
+      chapterIndex: Math.max(0, parsed.c),
+      blockIndex: Math.max(0, parsed.b),
+      startOffset: Math.max(0, parsed.s),
+      endOffset: Math.max(parsed.s, parsed.e),
+      snippet: typeof parsed.q === 'string' ? parsed.q : '',
+      savedAt: typeof parsed.t === 'string' ? parsed.t : new Date(0).toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
 
 interface HighlightRegistryLike {
   set(name: string, highlight: unknown): void;
@@ -413,6 +466,18 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
   const pendingProgressRef = useRef<ProgressPayload | null>(null);
   const selectionTimerRef = useRef<number | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
+  const hasUserNavigatedRef = useRef(false);
+  const lastLocalActionAtRef = useRef<string | null>(null);
+  const readingMarkerRef = useRef<ReadingMarkerRecord | null>(null);
+
+  useEffect(() => {
+    readingMarkerRef.current = readingMarker;
+  }, [readingMarker]);
+
+  useEffect(() => {
+    hasUserNavigatedRef.current = false;
+    lastLocalActionAtRef.current = null;
+  }, [book.id]);
 
   const showMarkerNotice = useCallback((message: string) => {
     setMarkerNotice(message);
@@ -481,7 +546,6 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
     ]).then(([remoteChapters, remoteProgress, cachedChapters, pendingLocal, savedMarker]) => {
       if (!active) return;
       setLoadingRemote(false);
-      setReadingMarker(savedMarker);
 
       const resolvedChapters =
         remoteChapters && remoteChapters.length > 0 ? remoteChapters : cachedChapters;
@@ -495,21 +559,44 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
         setRemoteError('Книга недоступна оффлайн и не загружена с сервера');
       }
 
-      const usePending =
+      const usePending = Boolean(
         pendingLocal &&
-        (!remoteProgress ||
-          !remoteProgress.updatedAt ||
-          pendingLocal.updatedAt >= remoteProgress.updatedAt);
+          (!remoteProgress ||
+            !remoteProgress.updatedAt ||
+            pendingLocal.updatedAt > remoteProgress.updatedAt),
+      );
       const chosenProgress = usePending ? pendingLocal : remoteProgress;
+      const remoteMarker = decodeMarkerCfi(book.id, remoteProgress?.cfi);
+      const pendingMarker = decodeMarkerCfi(book.id, pendingLocal?.cfi);
 
-      if (savedMarker) {
+      let chosenMarker: ReadingMarkerRecord | null = null;
+      if (usePending) {
+        chosenMarker =
+          pendingMarker ??
+          (savedMarker && (!remoteProgress?.updatedAt || savedMarker.savedAt >= remoteProgress.updatedAt)
+            ? savedMarker
+            : null);
+      } else if (remoteMarker && (!savedMarker || !remoteProgress?.updatedAt || remoteProgress.updatedAt >= savedMarker.savedAt)) {
+        chosenMarker = remoteMarker;
+        void saveReadingMarker(remoteMarker);
+      } else if (savedMarker && (!remoteProgress?.updatedAt || savedMarker.savedAt > remoteProgress.updatedAt)) {
+        chosenMarker = savedMarker;
+      } else if (savedMarker && remoteProgress?.updatedAt) {
+        void clearReadingMarker(book.id);
+      }
+
+      setReadingMarker(chosenMarker);
+      lastLocalActionAtRef.current =
+        chosenProgress?.updatedAt ?? chosenMarker?.savedAt ?? null;
+
+      if (chosenMarker && (!chosenProgress?.updatedAt || chosenMarker.savedAt >= chosenProgress.updatedAt)) {
         setCurrentChapterIndex(
-          Math.max(0, Math.min(savedMarker.chapterIndex, Math.max(0, (resolvedChapters?.length || 1) - 1))),
+          Math.max(0, Math.min(chosenMarker.chapterIndex, Math.max(0, (resolvedChapters?.length || 1) - 1))),
         );
         targetBlockRef.current = {
-          chapterIndex: savedMarker.chapterIndex,
-          blockIndex: savedMarker.blockIndex,
-          charOffset: savedMarker.startOffset,
+          chapterIndex: chosenMarker.chapterIndex,
+          blockIndex: chosenMarker.blockIndex,
+          charOffset: chosenMarker.startOffset,
         };
         setJumpTick((t) => t + 1);
       } else if (chosenProgress) {
@@ -750,7 +837,9 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
   );
 
   useEffect(() => {
-    if (pageWidth <= 0 || loadingRemote || chapters.length === 0) return;
+    if (!hasUserNavigatedRef.current || pageWidth <= 0 || loadingRemote || chapters.length === 0) {
+      return;
+    }
     const globalPage = getGlobalPageNumber();
     const percentage = totalBookPages > 1 ? (globalPage - 1) / (totalBookPages - 1) : 1;
 
@@ -766,12 +855,15 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
       }),
     );
 
+    const now = new Date().toISOString();
+    lastLocalActionAtRef.current = now;
     const payload: ProgressPayload = {
       chapterIndex: currentChapterIndex,
       blockIndex,
       charOffset,
       percentage,
-      updatedAt: new Date().toISOString(),
+      cfi: encodeMarkerCfi(readingMarkerRef.current),
+      updatedAt: now,
     };
     pendingProgressRef.current = payload;
 
@@ -797,6 +889,56 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
     persistProgressPayload,
   ]);
 
+  const applyRemoteProgressState = useCallback(
+    async (remoteProgress: ProgressPayload) => {
+      await clearPendingProgress(book.id);
+      pendingProgressRef.current = null;
+      hasUserNavigatedRef.current = false;
+      lastLocalActionAtRef.current = remoteProgress.updatedAt || null;
+
+      const snap: SyncSnapshotRecord = {
+        ...remoteProgress,
+        bookId: book.id,
+        synced: true,
+        savedAt: new Date().toISOString(),
+      };
+      setSyncSnapshot(snap);
+      await saveSyncSnapshot(book.id, remoteProgress, true);
+
+      const remoteMarker = decodeMarkerCfi(book.id, remoteProgress.cfi);
+      if (remoteMarker) {
+        readingMarkerRef.current = remoteMarker;
+        setReadingMarker(remoteMarker);
+        await saveReadingMarker(remoteMarker);
+      } else {
+        readingMarkerRef.current = null;
+        setReadingMarker(null);
+        await clearReadingMarker(book.id);
+      }
+
+      const jumpTarget =
+        remoteMarker &&
+        (!remoteProgress.updatedAt || remoteMarker.savedAt >= remoteProgress.updatedAt)
+          ? {
+              chapterIndex: remoteMarker.chapterIndex,
+              blockIndex: remoteMarker.blockIndex,
+              charOffset: remoteMarker.startOffset,
+            }
+          : {
+              chapterIndex: remoteProgress.chapterIndex,
+              blockIndex: remoteProgress.blockIndex,
+              charOffset: remoteProgress.charOffset || 0,
+            };
+
+      targetBlockRef.current = jumpTarget;
+      setCurrentChapterIndex(
+        Math.max(0, Math.min(jumpTarget.chapterIndex, Math.max(0, chapters.length - 1))),
+      );
+      setJumpTick((t) => t + 1);
+    },
+    [book.id, chapters.length],
+  );
+
   useEffect(() => {
     const flush = () => {
       if (pendingProgressRef.current) {
@@ -805,17 +947,37 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
         void persistProgressPayload(toSend);
       }
     };
+    const pullIfNewer = async () => {
+      if (!book.isRemote || loadingRemote || pendingProgressRef.current) return;
+      const remoteProgress = await fetchRemoteProgress(book.id);
+      if (!remoteProgress?.updatedAt) return;
+      if (
+        !lastLocalActionAtRef.current ||
+        remoteProgress.updatedAt > lastLocalActionAtRef.current
+      ) {
+        await applyRemoteProgressState(remoteProgress);
+      }
+    };
     const onVisibility = () => {
-      if (document.visibilityState === 'hidden') flush();
+      if (document.visibilityState === 'hidden') {
+        flush();
+      } else if (document.visibilityState === 'visible') {
+        void pullIfNewer();
+      }
+    };
+    const onFocus = () => {
+      void pullIfNewer();
     };
     document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', onFocus);
     window.addEventListener('pagehide', flush);
     return () => {
       document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', onFocus);
       window.removeEventListener('pagehide', flush);
       flush();
     };
-  }, [persistProgressPayload]);
+  }, [book.id, book.isRemote, loadingRemote, persistProgressPayload, applyRemoteProgressState]);
 
   const openSyncModal = useCallback(() => {
     const globalPage = getGlobalPageNumber();
@@ -834,27 +996,50 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
   const handleManualSync = useCallback(async () => {
     setSyncBusy(true);
     try {
+      if (book.isRemote) {
+        const remoteProgress = await fetchRemoteProgress(book.id);
+        const localActionAt =
+          pendingProgressRef.current?.updatedAt ??
+          (hasUserNavigatedRef.current ? lastLocalActionAtRef.current : null);
+        if (
+          remoteProgress?.updatedAt &&
+          (!localActionAt || remoteProgress.updatedAt > localActionAt)
+        ) {
+          await applyRemoteProgressState(remoteProgress);
+          showMarkerNotice('Загружена более новая позиция');
+          return;
+        }
+      }
+
       const globalPage = getGlobalPageNumber();
       const percentage = totalBookPages > 1 ? (globalPage - 1) / (totalBookPages - 1) : 1;
       const { blockIndex, charOffset } = detectVisiblePosition();
+      const now = new Date().toISOString();
       const payload: ProgressPayload = {
         chapterIndex: currentChapterIndex,
         blockIndex,
         charOffset,
         percentage,
-        updatedAt: new Date().toISOString(),
+        cfi: encodeMarkerCfi(readingMarkerRef.current),
+        updatedAt: now,
       };
       pendingProgressRef.current = null;
+      lastLocalActionAtRef.current = now;
       await persistProgressPayload(payload);
+      showMarkerNotice(book.isRemote ? 'Позиция синхронизирована' : 'Сохранено локально');
     } finally {
       setSyncBusy(false);
     }
   }, [
+    book.id,
+    book.isRemote,
     currentChapterIndex,
     totalBookPages,
     getGlobalPageNumber,
     detectVisiblePosition,
     persistProgressPayload,
+    applyRemoteProgressState,
+    showMarkerNotice,
   ]);
 
   const handlePullFromServer = useCallback(async () => {
@@ -863,32 +1048,18 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
     try {
       const remoteProgress = await fetchRemoteProgress(book.id);
       if (!remoteProgress) return;
-      await clearPendingProgress(book.id);
-      const snap: SyncSnapshotRecord = {
-        ...remoteProgress,
-        bookId: book.id,
-        synced: true,
-        savedAt: new Date().toISOString(),
-      };
-      setSyncSnapshot(snap);
-      await saveSyncSnapshot(book.id, remoteProgress, true);
-      targetBlockRef.current = {
-        chapterIndex: remoteProgress.chapterIndex,
-        blockIndex: remoteProgress.blockIndex,
-        charOffset: remoteProgress.charOffset || 0,
-      };
-      setCurrentChapterIndex(
-        Math.max(0, Math.min(remoteProgress.chapterIndex, Math.max(0, chapters.length - 1))),
-      );
-      setJumpTick((t) => t + 1);
+      await applyRemoteProgressState(remoteProgress);
       setSyncOpen(false);
+      showMarkerNotice('Позиция загружена с сервера');
     } finally {
       setSyncBusy(false);
     }
-  }, [book.id, book.isRemote, chapters.length]);
+  }, [book.id, book.isRemote, applyRemoteProgressState, showMarkerNotice]);
 
   const goToGlobalPage = useCallback(
     (targetGlobalPage: number) => {
+      hasUserNavigatedRef.current = true;
+      lastLocalActionAtRef.current = new Date().toISOString();
       let remaining = Math.max(1, Math.min(targetGlobalPage, totalBookPages)) - 1;
       for (let i = 0; i < chapters.length; i++) {
         const count = chapterPageCounts[i] || 1;
@@ -983,6 +1154,8 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
       event.stopPropagation();
       const targetIdx = Number(anchor.getAttribute('data-chapter-index'));
       if (!Number.isNaN(targetIdx) && targetIdx >= 0 && targetIdx < chapters.length) {
+        hasUserNavigatedRef.current = true;
+        lastLocalActionAtRef.current = new Date().toISOString();
         setCurrentChapterIndex(targetIdx);
         setCurrentChapterPage(0);
       }
@@ -1109,9 +1282,12 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
     };
 
     await saveReadingMarker(nextMarker);
+    readingMarkerRef.current = nextMarker;
     setReadingMarker(nextMarker);
     setSelectionPrompt(null);
     window.getSelection()?.removeAllRanges();
+    hasUserNavigatedRef.current = true;
+    lastLocalActionAtRef.current = now;
 
     const globalPage = getGlobalPageNumber();
     const percentage = totalBookPages > 1 ? (globalPage - 1) / (totalBookPages - 1) : 1;
@@ -1131,6 +1307,7 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
       blockIndex: nextMarker.blockIndex,
       charOffset: nextMarker.startOffset,
       percentage,
+      cfi: encodeMarkerCfi(nextMarker),
       updatedAt: now,
     };
     pendingProgressRef.current = null;
@@ -1165,9 +1342,36 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
 
   const handleClearReadingMarker = useCallback(async () => {
     await clearReadingMarker(book.id);
+    readingMarkerRef.current = null;
     setReadingMarker(null);
+    const now = new Date().toISOString();
+    hasUserNavigatedRef.current = true;
+    lastLocalActionAtRef.current = now;
+    if (book.isRemote) {
+      const globalPage = getGlobalPageNumber();
+      const percentage = totalBookPages > 1 ? (globalPage - 1) / (totalBookPages - 1) : 1;
+      const { blockIndex, charOffset } = detectVisiblePosition();
+      pendingProgressRef.current = null;
+      void persistProgressPayload({
+        chapterIndex: currentChapterIndex,
+        blockIndex,
+        charOffset,
+        percentage,
+        cfi: null,
+        updatedAt: now,
+      });
+    }
     showMarkerNotice('Метка снята');
-  }, [book.id, showMarkerNotice]);
+  }, [
+    book.id,
+    book.isRemote,
+    currentChapterIndex,
+    totalBookPages,
+    getGlobalPageNumber,
+    detectVisiblePosition,
+    persistProgressPayload,
+    showMarkerNotice,
+  ]);
 
   const stride = pageWidth + colGap;
   const globalPage = getGlobalPageNumber();
