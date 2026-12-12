@@ -1600,19 +1600,60 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
                 </svg>
                 <span>Направляющая линия</span>
               </button>
-              <button
-                type="button"
-                className="popover-item"
-                onClick={openSyncModal}
-              >
-                <svg viewBox="0 0 24 24">
-                  <path d="M21 12a9 9 0 0 1-15.4 6.4L3 16" />
-                  <path d="M3 12a9 9 0 0 1 15.4-6.4L21 8" />
-                  <polyline points="3 21 3 16 8 16" />
-                  <polyline points="21 3 21 8 16 8" />
-                </svg>
-                <span>Позиция и синхронизация</span>
-              </button>
+              <div className="popover-group">
+                <button
+                  type="button"
+                  className="popover-item popover-group-main"
+                  onClick={openSyncModal}
+                  title="Подробная позиция и синхронизация"
+                >
+                  <svg viewBox="0 0 24 24">
+                    <circle cx="12" cy="12" r="9" />
+                    <line x1="12" y1="11" x2="12" y2="16" />
+                    <circle cx="12" cy="8" r="0.9" fill="currentColor" stroke="none" />
+                  </svg>
+                  <span>Синхронизация</span>
+                </button>
+                <div className="popover-group-actions">
+                  <button
+                    type="button"
+                    className="popover-icon-btn"
+                    disabled={syncBusy}
+                    aria-label="Синхронизировать сейчас"
+                    title="Синхронизировать сейчас"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      void handleManualSync();
+                    }}
+                  >
+                    <svg viewBox="0 0 24 24">
+                      <path d="M21 12a9 9 0 0 1-15.4 6.4L3 16" />
+                      <path d="M3 12a9 9 0 0 1 15.4-6.4L21 8" />
+                      <polyline points="3 21 3 16 8 16" />
+                      <polyline points="21 3 21 8 16 8" />
+                    </svg>
+                  </button>
+                  {book.isRemote && (
+                    <button
+                      type="button"
+                      className="popover-icon-btn"
+                      disabled={syncBusy}
+                      aria-label="Загрузить с сервера"
+                      title="Загрузить с сервера"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        void handlePullFromServer();
+                      }}
+                    >
+                      <svg viewBox="0 0 24 24">
+                        <path d="M12 4v11" />
+                        <polyline points="7 10 12 15 17 10" />
+                        <path d="M5 20h14" />
+                      </svg>
+                    </button>
+                  )}
+                </div>
+              </div>
               <button
                 type="button"
                 className="popover-item"
@@ -1727,26 +1768,6 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
                         </div>
                       </div>
                     )}
-                    <div className="sync-actions">
-                      <button
-                        type="button"
-                        className="seg-btn is-active"
-                        disabled={syncBusy}
-                        onClick={() => void handleManualSync()}
-                      >
-                        {syncBusy ? 'Синхронизация…' : 'Синхронизировать сейчас'}
-                      </button>
-                      {book.isRemote && (
-                        <button
-                          type="button"
-                          className="seg-btn"
-                          disabled={syncBusy}
-                          onClick={() => void handlePullFromServer()}
-                        >
-                          Загрузить с сервера
-                        </button>
-                      )}
-                    </div>
                   </>
                 );
               })()}
