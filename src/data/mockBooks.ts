@@ -12,6 +12,7 @@ export interface BookItem {
   chapters: ChapterItem[];
   isRemote?: boolean;
   totalChapters?: number;
+  offlineSaved?: boolean;
 }
 
 export interface ReaderSettings {

@@ -14,6 +14,16 @@ import {
   type ProgressPayload,
 } from '../api/booksApi';
 import type { BookItem, ChapterItem, ReaderSettings } from '../data/mockBooks';
+import {
+  clearPendingProgress,
+  enqueuePendingProgress,
+  getCachedBookChapters,
+  getPendingProgressForBook,
+  getSyncSnapshot,
+  saveCachedBookChapters,
+  saveSyncSnapshot,
+  type SyncSnapshotRecord,
+} from '../offline/offlineDb';
 import { LiquidGlass } from './LiquidGlass';
 
 interface ReaderViewProps {
@@ -124,6 +134,32 @@ function getCaretPositionFromPoint(x: number, y: number): { node: Node; offset: 
   return null;
 }
 
+function extractSavedLineSnippet(
+  chapters: ChapterItem[],
+  chapterIndex: number,
+  blockIndex: number,
+  charOffset: number,
+): string {
+  const chapter = chapters[chapterIndex];
+  if (!chapter?.html) return '';
+  const doc = new DOMParser().parseFromString(chapter.html, 'text/html');
+  const blockEl = doc.querySelector(`[data-block-index="${blockIndex}"]`);
+  const fullText = blockEl?.textContent?.replace(/\s+/g, ' ').trim() ?? '';
+  if (!fullText) return '';
+  const start = Math.max(0, Math.min(charOffset, Math.max(0, fullText.length - 1)));
+  const slice = fullText.slice(start, start + 110).trim();
+  const prefix = start > 0 ? '…' : '';
+  const suffix = start + 110 < fullText.length ? '…' : '';
+  return `${prefix}${slice}${suffix}`;
+}
+
+function formatSyncTime(iso: string | null | undefined): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
 export function ReaderView({ book, onClose }: ReaderViewProps) {
   const [chapters, setChapters] = useState<ChapterItem[]>(book.chapters);
   const [loadingRemote, setLoadingRemote] = useState(
@@ -145,6 +181,15 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
   const [hudOpen, setHudOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [syncOpen, setSyncOpen] = useState(false);
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [syncSnapshot, setSyncSnapshot] = useState<SyncSnapshotRecord | null>(null);
+  const [livePositionPreview, setLivePositionPreview] = useState<{
+    chapterIndex: number;
+    blockIndex: number;
+    charOffset: number;
+    percentage: number;
+  } | null>(null);
   const [guideActive, setGuideActive] = useState(false);
   const [guideY, setGuideY] = useState(() => Math.round(window.innerHeight * 0.45));
 
@@ -160,6 +205,16 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
   const pendingProgressRef = useRef<ProgressPayload | null>(null);
 
   useEffect(() => {
+    let active = true;
+    getSyncSnapshot(book.id).then((snap) => {
+      if (active && snap) setSyncSnapshot(snap);
+    });
+    return () => {
+      active = false;
+    };
+  }, [book.id]);
+
+  useEffect(() => {
     if (!book.isRemote || !book.totalChapters || book.totalChapters <= 0) {
       return;
     }
@@ -168,24 +223,48 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
     Promise.all([
       fetchRemoteChapters(book.id, book.totalChapters),
       fetchRemoteProgress(book.id),
-    ]).then(([remoteChapters, remoteProgress]) => {
+      getCachedBookChapters(book.id),
+      getPendingProgressForBook(book.id),
+    ]).then(([remoteChapters, remoteProgress, cachedChapters, pendingLocal]) => {
       if (!active) return;
       setLoadingRemote(false);
-      if (remoteChapters && remoteChapters.length > 0) {
-        setChapters(remoteChapters);
+
+      const resolvedChapters =
+        remoteChapters && remoteChapters.length > 0 ? remoteChapters : cachedChapters;
+      if (resolvedChapters && resolvedChapters.length > 0) {
+        setChapters(resolvedChapters);
         setRemoteError(null);
+        if (remoteChapters && remoteChapters.length > 0) {
+          void saveCachedBookChapters(book, remoteChapters);
+        }
       } else {
-        setRemoteError('Не удалось загрузить главы книги');
+        setRemoteError('Книга недоступна оффлайн и не загружена с сервера');
       }
-      if (remoteProgress) {
+
+      const usePending =
+        pendingLocal &&
+        (!remoteProgress ||
+          !remoteProgress.updatedAt ||
+          pendingLocal.updatedAt >= remoteProgress.updatedAt);
+      const chosenProgress = usePending ? pendingLocal : remoteProgress;
+
+      if (chosenProgress) {
         setCurrentChapterIndex(
-          Math.max(0, Math.min(remoteProgress.chapterIndex, (remoteChapters?.length || 1) - 1)),
+          Math.max(0, Math.min(chosenProgress.chapterIndex, (resolvedChapters?.length || 1) - 1)),
         );
         targetBlockRef.current = {
-          chapterIndex: remoteProgress.chapterIndex,
-          blockIndex: remoteProgress.blockIndex,
-          charOffset: remoteProgress.charOffset || 0,
+          chapterIndex: chosenProgress.chapterIndex,
+          blockIndex: chosenProgress.blockIndex,
+          charOffset: chosenProgress.charOffset || 0,
         };
+        const snap: SyncSnapshotRecord = {
+          ...chosenProgress,
+          bookId: book.id,
+          synced: !usePending,
+          savedAt: new Date().toISOString(),
+        };
+        setSyncSnapshot(snap);
+        void saveSyncSnapshot(book.id, chosenProgress, !usePending);
       }
     });
 
@@ -344,6 +423,39 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
     return { blockIndex: 0, charOffset: 0 };
   }, []);
 
+  const persistProgressPayload = useCallback(
+    async (payload: ProgressPayload) => {
+      if (!book.isRemote) {
+        const snap: SyncSnapshotRecord = {
+          ...payload,
+          bookId: book.id,
+          synced: false,
+          savedAt: new Date().toISOString(),
+        };
+        setSyncSnapshot(snap);
+        await saveSyncSnapshot(book.id, payload, false);
+        return false;
+      }
+
+      const ok = await saveRemoteProgress(book.id, payload);
+      if (ok) {
+        await clearPendingProgress(book.id);
+      } else {
+        await enqueuePendingProgress(book.id, payload);
+      }
+      const snap: SyncSnapshotRecord = {
+        ...payload,
+        bookId: book.id,
+        synced: ok,
+        savedAt: new Date().toISOString(),
+      };
+      setSyncSnapshot(snap);
+      await saveSyncSnapshot(book.id, payload, ok);
+      return ok;
+    },
+    [book.id, book.isRemote],
+  );
+
   useEffect(() => {
     if (pageWidth <= 0 || loadingRemote || chapters.length === 0) return;
     const globalPage = getGlobalPageNumber();
@@ -357,8 +469,6 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
         percentage,
       }),
     );
-
-    if (!book.isRemote) return;
 
     const { blockIndex, charOffset } = detectVisiblePosition();
     const payload: ProgressPayload = {
@@ -374,14 +484,13 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
       if (pendingProgressRef.current) {
         const toSend = pendingProgressRef.current;
         pendingProgressRef.current = null;
-        void saveRemoteProgress(book.id, toSend);
+        void persistProgressPayload(toSend);
       }
     }, 600);
 
     return () => window.clearTimeout(timer);
   }, [
     book.id,
-    book.isRemote,
     loadingRemote,
     chapters.length,
     currentChapterIndex,
@@ -390,15 +499,15 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
     pageWidth,
     getGlobalPageNumber,
     detectVisiblePosition,
+    persistProgressPayload,
   ]);
 
   useEffect(() => {
-    if (!book.isRemote) return;
     const flush = () => {
       if (pendingProgressRef.current) {
         const toSend = pendingProgressRef.current;
         pendingProgressRef.current = null;
-        void saveRemoteProgress(book.id, toSend);
+        void persistProgressPayload(toSend);
       }
     };
     const onVisibility = () => {
@@ -411,7 +520,76 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
       window.removeEventListener('pagehide', flush);
       flush();
     };
-  }, [book.id, book.isRemote]);
+  }, [persistProgressPayload]);
+
+  const openSyncModal = useCallback(() => {
+    const globalPage = getGlobalPageNumber();
+    const percentage = totalBookPages > 1 ? (globalPage - 1) / (totalBookPages - 1) : 1;
+    const { blockIndex, charOffset } = detectVisiblePosition();
+    setLivePositionPreview({
+      chapterIndex: currentChapterIndex,
+      blockIndex,
+      charOffset,
+      percentage,
+    });
+    setMenuOpen(false);
+    setSyncOpen(true);
+  }, [currentChapterIndex, totalBookPages, getGlobalPageNumber, detectVisiblePosition]);
+
+  const handleManualSync = useCallback(async () => {
+    setSyncBusy(true);
+    try {
+      const globalPage = getGlobalPageNumber();
+      const percentage = totalBookPages > 1 ? (globalPage - 1) / (totalBookPages - 1) : 1;
+      const { blockIndex, charOffset } = detectVisiblePosition();
+      const payload: ProgressPayload = {
+        chapterIndex: currentChapterIndex,
+        blockIndex,
+        charOffset,
+        percentage,
+        updatedAt: new Date().toISOString(),
+      };
+      pendingProgressRef.current = null;
+      await persistProgressPayload(payload);
+    } finally {
+      setSyncBusy(false);
+    }
+  }, [
+    currentChapterIndex,
+    totalBookPages,
+    getGlobalPageNumber,
+    detectVisiblePosition,
+    persistProgressPayload,
+  ]);
+
+  const handlePullFromServer = useCallback(async () => {
+    if (!book.isRemote) return;
+    setSyncBusy(true);
+    try {
+      const remoteProgress = await fetchRemoteProgress(book.id);
+      if (!remoteProgress) return;
+      await clearPendingProgress(book.id);
+      const snap: SyncSnapshotRecord = {
+        ...remoteProgress,
+        bookId: book.id,
+        synced: true,
+        savedAt: new Date().toISOString(),
+      };
+      setSyncSnapshot(snap);
+      await saveSyncSnapshot(book.id, remoteProgress, true);
+      targetBlockRef.current = {
+        chapterIndex: remoteProgress.chapterIndex,
+        blockIndex: remoteProgress.blockIndex,
+        charOffset: remoteProgress.charOffset || 0,
+      };
+      setCurrentChapterIndex(
+        Math.max(0, Math.min(remoteProgress.chapterIndex, Math.max(0, chapters.length - 1))),
+      );
+      setSyncOpen(false);
+    } finally {
+      setSyncBusy(false);
+    }
+  }, [book.id, book.isRemote, chapters.length]);
 
   const goToGlobalPage = useCallback(
     (targetGlobalPage: number) => {
@@ -462,7 +640,9 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
         event.preventDefault();
         prevPage();
       } else if (event.key === 'Escape') {
-        if (settingsOpen) {
+        if (syncOpen) {
+          setSyncOpen(false);
+        } else if (settingsOpen) {
           setSettingsOpen(false);
         } else if (menuOpen) {
           setMenuOpen(false);
@@ -475,7 +655,7 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [nextPage, prevPage, settingsOpen, menuOpen, guideActive, toggleHud]);
+  }, [nextPage, prevPage, syncOpen, settingsOpen, menuOpen, guideActive, toggleHud]);
 
   const updateGuidePosition = useCallback((clientY: number) => {
     const clamped = Math.max(60, Math.min(window.innerHeight - 60, clientY));
@@ -612,9 +792,17 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
 
         {hudOpen && (
           <>
-            <div className="hud-top-status">
+            <button
+              type="button"
+              className="hud-top-status hud-top-status-btn"
+              onClick={(e) => {
+                e.stopPropagation();
+                openSyncModal();
+              }}
+              title="Посмотреть сохранённую позицию"
+            >
               {remaining === 0 ? 'Последняя с. главы' : `${remaining} с. до конца главы`}
-            </div>
+            </button>
             <div className="hud-bottom-scrubber">
               <input
                 className="scrubber"
@@ -709,6 +897,19 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
               <button
                 type="button"
                 className="popover-item"
+                onClick={openSyncModal}
+              >
+                <svg viewBox="0 0 24 24">
+                  <path d="M21 12a9 9 0 0 1-15.4 6.4L3 16" />
+                  <path d="M3 12a9 9 0 0 1 15.4-6.4L21 8" />
+                  <polyline points="3 21 3 16 8 16" />
+                  <polyline points="21 3 21 8 16 8" />
+                </svg>
+                <span>Позиция и синхронизация</span>
+              </button>
+              <button
+                type="button"
+                className="popover-item"
                 onClick={() => {
                   setMenuOpen(false);
                   setSettingsOpen(true);
@@ -717,6 +918,108 @@ export function ReaderView({ book, onClose }: ReaderViewProps) {
                 <span className="aa-glyph">АА</span>
                 <span>Темы и настройки</span>
               </button>
+            </div>
+          </LiquidGlass>
+        </>
+      )}
+
+      {syncOpen && (
+        <>
+          <div className="glass-backdrop dimmed" onClick={() => setSyncOpen(false)} />
+          <LiquidGlass
+            as="section"
+            className="glass-sheet"
+            preset="regular"
+            tone="dark"
+            interactive={false}
+            radius={24}
+            params={SHEET_GLASS_PARAMS}
+          >
+            <div className="sheet-header">
+              <h2 className="sheet-title">Позиция и синхронизация</h2>
+              <button
+                type="button"
+                className="sheet-close"
+                aria-label="Закрыть"
+                onClick={() => setSyncOpen(false)}
+              >
+                ×
+              </button>
+            </div>
+            <div className="sheet-body">
+              {(() => {
+                const fallbackPos = livePositionPreview ?? {
+                  chapterIndex: currentChapterIndex,
+                  blockIndex: 0,
+                  charOffset: 0,
+                  percentage: totalBookPages > 1 ? (globalPage - 1) / (totalBookPages - 1) : 1,
+                };
+                const pos = syncSnapshot ?? {
+                  ...fallbackPos,
+                  updatedAt: new Date().toISOString(),
+                  synced: false,
+                  savedAt: '',
+                };
+                const savedChapter = chapters[pos.chapterIndex];
+                const snippet = extractSavedLineSnippet(
+                  chapters,
+                  pos.chapterIndex,
+                  pos.blockIndex,
+                  pos.charOffset,
+                );
+                const statusText = !book.isRemote
+                  ? 'Локальный режим (без сервера)'
+                  : pos.synced
+                    ? `Синхронизировано · ${formatSyncTime(pos.updatedAt)}`
+                    : `Ожидает сети (оффлайн) · ${formatSyncTime(pos.updatedAt)}`;
+
+                return (
+                  <>
+                    <div className="sync-row">
+                      <span className="setting-label">Статус</span>
+                      <span className="sync-value">{statusText}</span>
+                    </div>
+                    <div className="sync-row">
+                      <span className="setting-label">Глава</span>
+                      <span className="sync-value">
+                        {pos.chapterIndex + 1} — {savedChapter?.title || 'Глава'}
+                      </span>
+                    </div>
+                    <div className="sync-row">
+                      <span className="setting-label">Блок / Символ</span>
+                      <span className="sync-value">
+                        абз. #{pos.blockIndex} · симв. {pos.charOffset} ({Math.round(pos.percentage * 100)}%)
+                      </span>
+                    </div>
+                    {snippet && (
+                      <div className="sync-snippet">
+                        <span className="sync-snippet-label">Сохранённая строка</span>
+                        <p className="sync-snippet-text">«{snippet}»</p>
+                      </div>
+                    )}
+                    <div className="sync-actions">
+                      <button
+                        type="button"
+                        className="seg-btn is-active"
+                        disabled={syncBusy}
+                        onClick={() => void handleManualSync()}
+                      >
+                        {syncBusy ? 'Синхронизация…' : 'Синхронизировать сейчас'}
+                      </button>
+                      {book.isRemote && (
+                        <button
+                          type="button"
+                          className="seg-btn"
+                          disabled={syncBusy}
+                          onClick={() => void handlePullFromServer()}
+                        >
+                          Загрузить с сервера
+                        </button>
+                      )}
+                    </div>
+                  </>
+                );
+              })()}
             </div>
           </LiquidGlass>
         </>

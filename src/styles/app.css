@@ -47,9 +47,15 @@ body,
 .library-scene {
   max-width: 1180px;
   margin: 0 auto;
-  padding: 36px 24px 72px;
+  padding: 36px 24px 36px;
   min-height: 100vh;
   background: var(--bg);
+  display: flex;
+  flex-direction: column;
+}
+
+.library-main {
+  flex: 1;
 }
 
 .library-scene.has-search {
@@ -154,6 +160,41 @@ body,
   font-weight: 500;
   line-height: 1.3;
   color: var(--text-strong);
+}
+
+.offline-btn {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  color: var(--text-strong);
+  font-size: 14px;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+}
+
+.offline-btn.is-saved {
+  opacity: 1;
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #000000;
+  font-weight: 600;
+}
+
+.cover-wrap:hover .offline-btn {
+  opacity: 1;
+}
+
+.offline-btn:hover {
+  border-color: var(--accent);
 }
 
 .delete-btn {
@@ -281,6 +322,18 @@ body,
   color: var(--text-muted);
   font-size: 14px;
   pointer-events: none;
+}
+
+.library-footer {
+  margin-top: 40px;
+  padding-top: 18px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
 }
 
 /* ─────────────────────────────────────────────
@@ -483,6 +536,20 @@ body.two-column .stage {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.hud-top-status-btn {
+  pointer-events: auto;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  padding: 0 10px;
+  border-radius: 999px;
+  transition: color 0.15s ease;
+}
+
+.hud-top-status-btn:hover {
+  color: var(--text-strong);
 }
 
 .hud-bottom-scrubber {
@@ -732,6 +799,51 @@ body.two-column .stage {
   font-weight: 600;
 }
 
+.sync-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.sync-value {
+  font-size: 13px;
+  color: var(--text-strong);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.sync-snippet {
+  margin-top: 6px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: rgba(0, 0, 0, 0.45);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.sync-snippet-label {
+  display: block;
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-bottom: 6px;
+}
+
+.sync-snippet-text {
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--text);
+}
+
+.sync-actions {
+  margin-top: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 @media (max-width: 768px) {
   .library-scene {
     padding: 20px 16px 48px;
@@ -756,7 +868,8 @@ body.two-column .stage {
     gap: 22px 14px;
   }
 
-  .delete-btn {
+  .delete-btn,
+  .offline-btn {
     opacity: 1;
   }
 

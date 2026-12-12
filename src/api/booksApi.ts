@@ -147,15 +147,16 @@ export async function fetchRemoteProgress(bookId: string): Promise<ProgressPaylo
   }
 }
 
-export async function saveRemoteProgress(bookId: string, payload: ProgressPayload): Promise<void> {
+export async function saveRemoteProgress(bookId: string, payload: ProgressPayload): Promise<boolean> {
   try {
-    await fetch(apiUrl(`/api/books/${encodeURIComponent(bookId)}/progress`), {
+    const res = await fetch(apiUrl(`/api/books/${encodeURIComponent(bookId)}/progress`), {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
       keepalive: true,
     });
+    return res.ok;
   } catch {
-    // Ignore transient network errors during background sync
+    return false;
   }
 }

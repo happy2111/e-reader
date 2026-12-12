@@ -1,15 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import type { BookItem } from '../data/mockBooks';
+import { formatBytes, type StorageEstimateInfo } from '../offline/offlineDb';
 import { LiquidGlass } from './LiquidGlass';
 
 interface LibraryViewProps {
   books: BookItem[];
+  isOffline: boolean;
+  offlineIds: Set<string>;
+  savingOfflineId: string | null;
+  storageEstimate: StorageEstimateInfo | null;
   uploading?: boolean;
   errorMessage?: string | null;
   onDismissError?: () => void;
   onOpenBook: (book: BookItem) => void;
   onUploadFile: (file: File) => void;
   onDeleteBook: (bookId: string) => void;
+  onToggleOffline: (book: BookItem) => void;
 }
 
 const SEARCH_PILL_PARAMS = {
@@ -34,12 +40,17 @@ const UPLOAD_BTN_PARAMS = {
 
 export function LibraryView({
   books,
+  isOffline,
+  offlineIds,
+  savingOfflineId,
+  storageEstimate,
   uploading = false,
   errorMessage = null,
   onDismissError,
   onOpenBook,
   onUploadFile,
   onDeleteBook,
+  onToggleOffline,
 }: LibraryViewProps) {
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -189,7 +200,7 @@ export function LibraryView({
       />
 
       <div className={`library-scene ${searchOpen ? 'has-search' : ''}`}>
-        <main>
+        <main className="library-main">
           {filteredBooks.length > 0 ? (
             <section className="books-grid" aria-label="Книги">
               {filteredBooks.map((book) => {
@@ -208,6 +219,9 @@ export function LibraryView({
                   }
                 }
 
+                const isSavedOffline = offlineIds.has(book.id);
+                const isSaving = savingOfflineId === book.id;
+
                 return (
                   <article
                     key={book.id}
@@ -220,6 +234,19 @@ export function LibraryView({
                       ) : (
                         <div className="cover-fallback">{book.title}</div>
                       )}
+                      <button
+                        className={`offline-btn ${isSavedOffline ? 'is-saved' : ''}`}
+                        type="button"
+                        aria-label={isSavedOffline ? 'Удалить из оффлайна' : 'Сохранить оффлайн'}
+                        title={isSavedOffline ? 'Сохранено оффлайн' : 'Сохранить оффлайн'}
+                        disabled={isSaving}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          onToggleOffline(book);
+                        }}
+                      >
+                        {isSaving ? '…' : isSavedOffline ? '✓' : '↓'}
+                      </button>
                       <button
                         className="delete-btn"
                         type="button"
@@ -261,6 +288,17 @@ export function LibraryView({
             </div>
           )}
         </main>
+
+        {isOffline && (
+          <footer className="library-footer">
+            <span>Оффлайн</span>
+            <span>
+              {storageEstimate
+                ? `Осталось ${formatBytes(storageEstimate.remainingBytes)}`
+                : 'Хранилище: нет данных'}
+            </span>
+          </footer>
+        )}
       </div>
     </div>
   );
